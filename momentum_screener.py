@@ -321,9 +321,23 @@ def clean_numeric_series(series):
     return pd.to_numeric(cleaned, errors="coerce")
 
 
+def parse_buy_date_value(val):
+    """Parse a single buy-date cell cleanly, supporting DD/MM/YYYY, YYYY-MM-DD, and Excel dates."""
+    if pd.isna(val):
+        return pd.NaT
+    if isinstance(val, (pd.Timestamp, datetime.date, datetime.datetime)):
+        return pd.to_datetime(val)
+    text = str(val).strip()
+    if not text or text.lower() in ("nan", "none", "null", "-", "na"):
+        return pd.NaT
+    # Explicit ISO YYYY-MM-DD / YYYY/MM/DD keeps month before day; otherwise default dayfirst=True (DD/MM/YYYY)
+    dayfirst = not bool(re.match(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}", text))
+    return pd.to_datetime(text, dayfirst=dayfirst, errors="coerce")
+
+
 def detect_holdings_columns(columns):
     """
-    Identify symbol, shares, and buy-price columns safely without matching date
+    Identify symbol, shares, buy-price, and buy-date columns safely without matching date
     or total-value columns as buy price.
     """
     cols = list(columns)
@@ -348,7 +362,18 @@ def detect_holdings_columns(columns):
         if match is not None:
             px_col = match
             break
-    return sym_col, sh_col, px_col
+
+    # Detect Buy Date column while ignoring CMP/rebalance dates
+    dt_exclude = ("cmp", "close", "rebal", "as of", "as_of")
+    dt_candidates = [c for c in cols if not any(ex in c.lower() for ex in dt_exclude)]
+    dt_col = None
+    for kw in ("buy date", "buy_date", "purchase date", "entry date", "trade date", "order date", "acquired", "date"):
+        match = next((c for c in dt_candidates if kw in c.lower()), None)
+        if match is not None:
+            dt_col = match
+            break
+
+    return sym_col, sh_col, px_col, dt_col
 
 
 def normalize_holdings_df(df):
@@ -356,7 +381,7 @@ def normalize_holdings_df(df):
     Validate, clean, and consolidate uploaded/pasted portfolio rows by symbol.
     Returns (normalized_df, quantities_provided).
     """
-    sym_col, sh_col, px_col = detect_holdings_columns(df.columns)
+    sym_col, sh_col, px_col, dt_col = detect_holdings_columns(df.columns)
     if sym_col is None:
         raise ValueError("Uploaded file must contain a 'Symbol' or 'Stock' column.")
 
@@ -374,7 +399,7 @@ def normalize_holdings_df(df):
     work = work[(work["symbol"] != "") & (~work["symbol"].isin(["NAN", "NONE", "NULL"]))]
 
     if work.empty:
-        return pd.DataFrame(columns=["symbol", "shares", "buy_price", "has_buy_price"]), False
+        return pd.DataFrame(columns=["symbol", "shares", "buy_price", "has_buy_price", "buy_date"]), False
 
     if sh_col is not None:
         parsed_sh = clean_numeric_series(work[sh_col]).fillna(0.0)
@@ -392,7 +417,12 @@ def normalize_holdings_df(df):
     else:
         work["buy_price"] = np.nan
 
-    # Consolidate duplicate lots of the same symbol (sum shares, weighted avg cost)
+    if dt_col is not None:
+        work["buy_date"] = work[dt_col].apply(parse_buy_date_value)
+    else:
+        work["buy_date"] = pd.NaT
+
+    # Consolidate duplicate lots of the same symbol (sum shares, weighted avg cost, earliest buy date)
     consolidated = []
     for sym, grp in work.groupby("symbol", sort=False):
         sh_vals = grp["shares"].astype(float)
@@ -408,11 +438,14 @@ def normalize_holdings_df(df):
         else:
             bp_out = np.nan
             has_bp_flag = False
+        valid_dts = grp["buy_date"].dropna()
+        earliest_dt = valid_dts.min() if not valid_dts.empty else pd.NaT
         consolidated.append({
             "symbol": sym,
             "shares": max(1, total_sh) if quantities_provided else 1,
             "buy_price": bp_out,
             "has_buy_price": has_bp_flag,
+            "buy_date": earliest_dt,
         })
 
     return pd.DataFrame(consolidated), quantities_provided
@@ -444,11 +477,14 @@ def reconcile_holdings(
     universe_symbols=None,
     quantities_provided=True,
     idle_cash=None,
+    as_of_date=None,
+    default_buy_date=None,
 ):
     """
     Reconcile existing holdings against target momentum ranks:
     - HOLD if rank <= exit_rank
     - SELL otherwise (using actual market price even if liquidity-excluded)
+    - Calculate Buy Date & Days Held relative to as_of_date
     - BUY top replacement stocks using freed cash + remaining idle cash
       (never immediately re-buying a stock sold in the same rebalance).
     Returns (orders_df, summary_dict).
@@ -464,6 +500,11 @@ def reconcile_holdings(
         if ("cmp_date" in rank_df.columns and not rank_df.empty)
         else datetime.datetime.today().strftime("%d-%b-%Y")
     )
+    eval_ts = pd.to_datetime(as_of_date if as_of_date is not None else latest_date_str, errors="coerce")
+    if pd.isna(eval_ts):
+        eval_ts = pd.Timestamp.today()
+    eval_ts = eval_ts.normalize()
+    default_buy_ts = parse_buy_date_value(default_buy_date) if default_buy_date is not None else pd.NaT
 
     decisions = []
     retained_symbols = set()
@@ -471,6 +512,7 @@ def reconcile_holdings(
     kept_curr_val = 0.0
     freed_cash = 0.0
     total_invested_with_cost = 0.0
+    held_days_list = []
     all_have_buy_price = bool(not holdings_df.empty and holdings_df["has_buy_price"].all())
 
     for _, row in holdings_df.iterrows():
@@ -478,6 +520,20 @@ def reconcile_holdings(
         sh = int(row["shares"]) if quantities_provided else 1
         has_bp = bool(row.get("has_buy_price", pd.notna(row.get("buy_price"))))
         raw_bp = row.get("buy_price", np.nan)
+        row_buy_ts = row.get("buy_date", pd.NaT)
+        if pd.isna(row_buy_ts):
+            row_buy_ts = default_buy_ts
+        else:
+            row_buy_ts = pd.to_datetime(row_buy_ts, errors="coerce")
+
+        if pd.notna(row_buy_ts):
+            row_buy_ts = row_buy_ts.normalize()
+            buy_date_str = row_buy_ts.strftime("%d-%b-%Y")
+            days_held = int((eval_ts - row_buy_ts).days)
+            held_days_list.append(days_held)
+        else:
+            buy_date_str = "-"
+            days_held = "-"
 
         ranked_cmp = cmp_lookup.get(sym)
         fallback_cmp = raw_cmp_lookup.get(sym)
@@ -531,6 +587,8 @@ def reconcile_holdings(
             "symbol": sym,
             "company": name_mapping.get(sym, sym),
             "rank": int(curr_rank) if curr_rank is not None else "Out",
+            "buy_date": buy_date_str,
+            "days_held": days_held,
             "buy_price": round(bp, 2),
             "cmp": round(eval_cmp, 2),
             "cmp_date": curr_date,
@@ -585,6 +643,8 @@ def reconcile_holdings(
             "symbol": sym,
             "company": name_mapping.get(sym, sym),
             "rank": int(row["rank"]),
+            "buy_date": "-",
+            "days_held": "-",
             "buy_price": cmp_val,
             "cmp": cmp_val,
             "cmp_date": row.get("cmp_date", latest_date_str),
@@ -621,6 +681,7 @@ def reconcile_holdings(
         "portfolio_value": portfolio_value,
         "total_invested_with_cost": round(total_invested_with_cost, 2),
         "quantities_provided": quantities_provided,
+        "avg_days_held": round(float(np.mean(held_days_list)), 1) if held_days_list else None,
     }
     return orders_df, summary
 
@@ -648,7 +709,7 @@ def generate_rebalance_orders(
     """Evaluate holdings in current_portfolio.csv against new ranks and size replacements."""
     current_df = load_current_portfolio()
     if current_df.empty:
-        holdings_norm = pd.DataFrame(columns=["symbol", "shares", "buy_price", "has_buy_price"])
+        holdings_norm = pd.DataFrame(columns=["symbol", "shares", "buy_price", "has_buy_price", "buy_date"])
         qty_flag = True
     else:
         holdings_norm, qty_flag = normalize_holdings_df(current_df)
@@ -840,9 +901,10 @@ def run_calendar_backtest(
     return df_m, pd.DataFrame(yearly_rows), pd.DataFrame(trades)
 
 
-def build_committed_portfolio_df(orders_df, existing_cost_map=None):
-    """Build updated portfolio holdings while preserving original buy price for HOLD stocks."""
+def build_committed_portfolio_df(orders_df, existing_cost_map=None, existing_date_map=None):
+    """Build updated portfolio holdings while preserving original buy price and buy date for HOLD stocks."""
     existing_cost_map = existing_cost_map or {}
+    existing_date_map = existing_date_map or {}
     new_portfolio = []
     for _, r in orders_df.iterrows():
         if r["action"] in ("HOLD", "BUY"):
@@ -851,12 +913,16 @@ def build_committed_portfolio_df(orders_df, existing_cost_map=None):
             if r["action"] == "HOLD":
                 orig_bp = existing_cost_map.get(sym, r.get("buy_price", r["cmp"]))
                 avg_px = float(orig_bp) if pd.notna(orig_bp) and float(orig_bp) > 0 else float(r["cmp"])
+                orig_dt = existing_date_map.get(sym, r.get("buy_date", "-"))
+                buy_dt = orig_dt if pd.notna(orig_dt) and str(orig_dt).strip() not in ("", "nan", "-") else r.get("cmp_date", "-")
             else:
                 avg_px = float(r["cmp"])
+                buy_dt = r.get("cmp_date", datetime.datetime.today().strftime("%d-%b-%Y"))
             new_portfolio.append({
                 "symbol": sym,
                 "company": r["company"],
                 "ticker": f"{sym}.NS",
+                "buy_date": buy_dt,
                 "shares": sh,
                 "avg_price": round(avg_px, 2),
                 "invested": round(sh * avg_px, 2),
@@ -905,13 +971,17 @@ def main():
     print(f"[✓] Saved full momentum ranking to {rank_file}")
 
     existing_cost_map = {}
+    existing_date_map = {}
     if args.init and os.path.exists(PORTFOLIO_FILE):
         print(f"[*] Resetting existing {PORTFOLIO_FILE} for initial portfolio creation...")
         os.remove(PORTFOLIO_FILE)
     elif os.path.exists(PORTFOLIO_FILE):
         prev_df = load_current_portfolio()
         if not prev_df.empty and {"symbol", "avg_price"}.issubset(prev_df.columns):
-            existing_cost_map = dict(zip(prev_df["symbol"].astype(str).str.strip().str.upper(), prev_df["avg_price"]))
+            syms_u = prev_df["symbol"].astype(str).str.strip().str.upper()
+            existing_cost_map = dict(zip(syms_u, prev_df["avg_price"]))
+            if "buy_date" in prev_df.columns:
+                existing_date_map = dict(zip(syms_u, prev_df["buy_date"]))
 
     orders_df, _ = generate_rebalance_orders(
         rank_df,
@@ -927,11 +997,11 @@ def main():
     orders_df.to_csv(order_file, index=False)
     print(f"\n[✓] Generated Rebalance Orders Sheet: {order_file}\n")
 
-    display_cols = ["action", "symbol", "company", "rank", "cmp", "cmp_date", "shares", "est_value", "reason"]
+    display_cols = ["action", "symbol", "company", "rank", "buy_date", "days_held", "cmp", "cmp_date", "shares", "est_value", "reason"]
     print(orders_df[display_cols].to_string(index=False))
 
     if args.commit:
-        save_current_portfolio(build_committed_portfolio_df(orders_df, existing_cost_map))
+        save_current_portfolio(build_committed_portfolio_df(orders_df, existing_cost_map, existing_date_map))
 
 
 if __name__ == "__main__":

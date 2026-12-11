@@ -371,6 +371,7 @@ with tab3:
     # Download Sample Excel / CSV Template
     sample_df = pd.DataFrame({
         "Symbol": ["STLTECH", "WELCORP", "HFCL", "CUPID", "LAURUSLABS"],
+        "Buy Date": ["13/09/2026", "13/09/2026", "13/09/2026", "13/09/2026", "13/09/2026"],
         "Shares": [11, 3, 42, 35, 5],
         "Buy Price": [897.40, 2676.60, 233.47, 280.00, 1968.16]
     })
@@ -380,7 +381,7 @@ with tab3:
         uploaded_file = st.file_uploader(
             "📤 Upload Your Bought Stocks File (Excel .xlsx or CSV .csv):",
             type=["xlsx", "csv"],
-            help="File should have at least a 'Symbol' column. 'Shares' and 'Buy Price' columns are optional."
+            help="File should have at least a 'Symbol' column. 'Buy Date', 'Shares', and 'Buy Price' columns are optional."
         )
     with col_up2:
         st.write("")
@@ -394,7 +395,7 @@ with tab3:
             help="Click to download a ready-to-fill sample template."
         )
 
-    col_opt1, col_opt2 = st.columns([2, 1])
+    col_opt1, col_opt2, col_opt3 = st.columns([2, 1, 1])
     with col_opt1:
         with st.expander("Or Paste Stock Symbols Directly (No file required)"):
             manual_symbols = st.text_area(
@@ -403,6 +404,21 @@ with tab3:
                 placeholder="e.g. STLTECH, WELCORP, HFCL, CUPID, LAURUSLABS"
             )
     with col_opt2:
+        use_default_buy_dt = st.checkbox(
+            "Input Buy Date",
+            value=False,
+            help="Check to specify a Buy Date for pasted symbols or rows missing a 'Buy Date' column, used to compute Days Held."
+        )
+        default_buy_dt_input = None
+        if use_default_buy_dt:
+            default_buy_dt_input = st.date_input(
+                "Buy Date (if not in file)",
+                value=actual_trading_dt - datetime.timedelta(days=30),
+                min_value=datetime.date(2010, 1, 1),
+                max_value=actual_trading_dt,
+                format="DD/MM/YYYY"
+            )
+    with col_opt3:
         override_cash = st.checkbox(
             "Specify Idle Broker Cash",
             value=False,
@@ -462,6 +478,8 @@ with tab3:
                 universe_symbols=universe_syms,
                 quantities_provided=quantities_provided,
                 idle_cash=idle_cash_input,
+                as_of_date=actual_trading_dt,
+                default_buy_date=default_buy_dt_input,
             )
 
             rank_col_name = f"Rank on {cmp_date_str}"
@@ -470,6 +488,8 @@ with tab3:
                 "Symbol": orders_df["symbol"],
                 "Company": orders_df["company"],
                 rank_col_name: orders_df["rank"],
+                "Buy Date": orders_df["buy_date"],
+                "Days Held": orders_df["days_held"],
                 "Buy Price (₹)": orders_df["buy_price"],
                 "CMP (₹)": orders_df["cmp"],
                 "Shares": orders_df["shares"],
@@ -483,6 +503,8 @@ with tab3:
             # Avoid mixed int/str dtype errors in Streamlit Arrow serialization
             if (display_df[rank_col_name] == "Out").any():
                 display_df[rank_col_name] = display_df[rank_col_name].astype(str)
+            if (display_df["Days Held"] == "-").any():
+                display_df["Days Held"] = display_df["Days Held"].astype(str)
             if not quantities_provided:
                 display_df["Shares"] = display_df["Shares"].astype(str)
 
@@ -500,13 +522,18 @@ with tab3:
             m4.metric("Portfolio Value", f"₹{recon_summary['portfolio_value']:,.2f}" if quantities_provided else "—")
             m5.metric("Total P&L", f"₹{total_pnl:,.2f}" if quantities_provided else "—", f"{total_pnl_pct:+.2f}%" if quantities_provided else None)
 
+            caption_parts = []
+            if recon_summary.get("avg_days_held") is not None:
+                caption_parts.append(f"⏳ *Avg Holding Period:* **{recon_summary['avg_days_held']:.0f} days** *(as of {cmp_date_str})*")
             if quantities_provided:
-                st.caption(
+                caption_parts.append(
                     f"💵 *Cash Breakdown — Freed from SELLs:* ₹{recon_summary['freed_cash']:,.2f} | "
                     f"*Idle Cash Used:* ₹{recon_summary['unallocated_cash']:,.2f} | "
                     f"*Spent on NEW BUYs:* ₹{recon_summary['actual_buy_spend']:,.2f} | "
                     f"*Remaining Cash:* ₹{recon_summary['remaining_cash']:,.2f}"
                 )
+            if caption_parts:
+                st.caption("  •  ".join(caption_parts))
 
             def style_action_recon(val):
                 if val == "HOLD":

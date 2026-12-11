@@ -281,6 +281,69 @@ class TestMomentumScreenerAuditFixes(unittest.TestCase):
                 buys = set(grp.loc[grp["side"] == "BUY", "symbol"])
                 self.assertEqual(len(sells & buys), 0, f"Simultaneous sell & buy on {dt}: {sells & buys}")
 
+    def test_buy_date_parsing_and_days_held_calculation(self):
+        """Verify Indian DD/MM/YYYY and ISO buy dates calculate exact Days Held & avg_days_held."""
+        raw_df = pd.DataFrame({
+            "Symbol": ["STK24", "STK24", "STK23"],
+            "Buy Date": ["13/09/2026", "25/09/2026", "2026-10-01"],
+            "Shares": [5, 5, 10],
+            "Buy Price": [100.0, 110.0, 120.0],
+        })
+        norm, qty_flag = ms.normalize_holdings_df(raw_df)
+        self.assertTrue(qty_flag)
+        _, close_df, vol_df, _ = _make_synthetic_market(n_days=265, n_stocks=25)
+        rank_df = ms.compute_momentum_ranks(close_df, vol_df)
+        raw_cmp, u_syms = ms.build_raw_cmp_lookup(close_df)
+        orders, summary = ms.reconcile_holdings(
+            holdings_df=norm,
+            rank_df=rank_df,
+            name_mapping={},
+            capital=50000.0,
+            n_hold=5,
+            exit_rank=15,
+            raw_cmp_lookup=raw_cmp,
+            universe_symbols=u_syms,
+            quantities_provided=qty_flag,
+            as_of_date=datetime.date(2026, 10, 21),
+        )
+        stk24 = orders[orders["symbol"] == "STK24"].iloc[0]
+        stk23 = orders[orders["symbol"] == "STK23"].iloc[0]
+        # Duplicate lot keeps earliest buy date (13-Sep-2026 -> 21-Oct-2026 = 38 days)
+        self.assertEqual(stk24["buy_date"], "13-Sep-2026")
+        self.assertEqual(stk24["days_held"], 38)
+        self.assertEqual(stk23["buy_date"], "01-Oct-2026")
+        self.assertEqual(stk23["days_held"], 20)
+        self.assertAlmostEqual(summary["avg_days_held"], 29.0, places=1)
+        # New buys should not pretend a past Buy Date or holding duration
+        new_buys = orders[orders["action"] == "BUY"]
+        if not new_buys.empty:
+            self.assertTrue((new_buys["buy_date"] == "-").all())
+            self.assertTrue((new_buys["days_held"] == "-").all())
+
+    def test_default_buy_date_applies_to_quick_paste_and_missing_dates(self):
+        """Verify default_buy_date populates Days Held when Buy Date column is omitted."""
+        norm, qty_flag = ms.normalize_holdings_df(pd.DataFrame({"Symbol": ["STK24", "STK23"]}))
+        _, close_df, vol_df, _ = _make_synthetic_market(n_days=265, n_stocks=25)
+        rank_df = ms.compute_momentum_ranks(close_df, vol_df)
+        raw_cmp, u_syms = ms.build_raw_cmp_lookup(close_df)
+        orders, summary = ms.reconcile_holdings(
+            holdings_df=norm,
+            rank_df=rank_df,
+            name_mapping={},
+            capital=50000.0,
+            n_hold=5,
+            exit_rank=15,
+            raw_cmp_lookup=raw_cmp,
+            universe_symbols=u_syms,
+            quantities_provided=qty_flag,
+            as_of_date=datetime.date(2026, 10, 21),
+            default_buy_date=datetime.date(2026, 9, 13),
+        )
+        held = orders[orders["action"].isin(["HOLD", "SELL"])]
+        self.assertTrue((held["buy_date"] == "13-Sep-2026").all())
+        self.assertTrue((held["days_held"] == 38).all())
+        self.assertAlmostEqual(summary["avg_days_held"], 38.0, places=1)
+
 
 if __name__ == "__main__":
     unittest.main()
