@@ -124,29 +124,35 @@ def download_data(tickers, start, cache_dir, refresh=False):
 def score_at(i, close_np, value_np, p):
     """Cross-sectional momentum score at row i. NaN = not eligible."""
     e = i - p.skip_days
-    window = close_np[e - p.vol_window:e + 1]
-    logret = np.diff(np.log(window), axis=0)
-    vol = np.nanstd(logret, axis=0, ddof=1) * np.sqrt(252)
+    window = np.where(close_np[e - p.vol_window:e + 1] > 0, close_np[e - p.vol_window:e + 1], np.nan)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            logret = np.diff(np.log(window), axis=0)
+            vol = np.nanstd(logret, axis=0, ddof=1) * np.sqrt(252)
 
-    valid = np.isfinite(close_np[e]) & (np.isfinite(window).sum(axis=0) >= 0.9 * len(window))
-    valid &= np.isfinite(vol) & (vol > 0)
-    for lb in p.lookbacks:
-        valid &= np.isfinite(close_np[e - lb])
+            valid = np.isfinite(close_np[e]) & (close_np[e] > 0) & (np.isfinite(window).sum(axis=0) >= 0.9 * len(window))
+            valid &= np.isfinite(vol) & (vol > 0)
+            for lb in p.lookbacks:
+                valid &= np.isfinite(close_np[e - lb]) & (close_np[e - lb] > 0)
 
-    # liquidity filter on median traded value
-    tv = np.nanmedian(value_np[i - p.liquidity_window:i + 1], axis=0)
-    valid &= np.isfinite(tv)
-    if valid.sum() < 10:
-        return np.full(close_np.shape[1], np.nan)
-    cutoff = np.percentile(tv[valid], 100 * p.liquidity_cut)
-    valid &= tv >= cutoff
+            # liquidity filter on median traded value
+            tv = np.nanmedian(value_np[i - p.liquidity_window:i + 1], axis=0)
+            valid &= np.isfinite(tv)
+            if valid.sum() < 10:
+                return np.full(close_np.shape[1], np.nan)
+            cutoff = np.percentile(tv[valid], 100 * p.liquidity_cut)
+            valid &= tv >= cutoff
 
-    zs = []
-    for lb in p.lookbacks:
-        ratio = (close_np[e] / close_np[e - lb] - 1.0) / np.where(valid, vol, np.nan)
-        m, s = np.nanmean(ratio[valid]), np.nanstd(ratio[valid], ddof=1)
-        zs.append((ratio - m) / s)
-    score = np.nanmean(np.vstack(zs), axis=0)
+            zs = []
+            for lb in p.lookbacks:
+                ratio = (close_np[e] / close_np[e - lb] - 1.0) / np.where(valid, vol, np.nan)
+                m, s = np.nanmean(ratio[valid]), np.nanstd(ratio[valid], ddof=1)
+                if np.isfinite(s) and s > 0:
+                    zs.append((ratio - m) / s)
+            if not zs:
+                return np.full(close_np.shape[1], np.nan)
+            score = np.nanmean(np.vstack(zs), axis=0)
     score[~valid] = np.nan
     return score
 
@@ -217,9 +223,11 @@ def run_backtest(open_, close, volume, bench, p):
             rank[order[:n_valid]] = np.arange(1, n_valid + 1)
 
             # ---- sells
+            sold_today = set()
             for j in list(hold):
                 if risk_off or rank[j] > p.exit_rank:
                     h = hold.pop(j)
+                    sold_today.add(j)
                     px = open_np[k, j] if np.isfinite(open_np[k, j]) else close_np[k, j]
                     px *= (1 - p.slippage)
                     gross = h["sh"] * px
@@ -238,7 +246,7 @@ def run_backtest(open_, close, volume, bench, p):
                 for j in order[:p.n_hold]:
                     if slots <= 0:
                         break
-                    if j in hold or not np.isfinite(score[j]):
+                    if j in hold or j in sold_today or not np.isfinite(score[j]):
                         continue
                     if not np.isfinite(open_np[k, j]) or open_np[k, j] <= 0:
                         continue

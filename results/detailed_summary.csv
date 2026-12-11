@@ -1,0 +1,7 @@
+Strategy,Final (Rs),CAGR %,Max DD %,Sharpe,Trades,Costs (₹),Tax (₹)
+"Strategy (Exit>40 Buffer, 3M+6M+9M)",956668,39.2,-33.5,1.45,854.0,76727.0,99776.0
+"Strategy (Exit>20 Strict, 3M+6M+9M)",913245,38.3,-37.2,1.42,1354.0,112753.0,89273.0
+3M Lookback Only (Exit>40),528572,27.6,-34.8,1.11,-,-,-
+6M Lookback Only (Exit>40),809934,35.8,-37.9,1.33,-,-,-
+9M Lookback Only (Exit>40),1270649,45.1,-33.6,1.64,-,-,-
+Nifty 500 Buy & Hold,235294,13.4,-38.3,0.81,-,-,-

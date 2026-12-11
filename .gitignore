@@ -6,3 +6,5 @@ env/
 venv/
 cache/
 .streamlit/
+nifty500_momentum_rank_*.csv
+rebalance_orders_*.csv
